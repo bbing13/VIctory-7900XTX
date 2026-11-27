@@ -89,8 +89,13 @@ mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
+pub mod agility;
+#[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+#[cfg(all(test, windows))]
+mod mesh_compute_tests;
+mod mesh_vs;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -121,7 +126,8 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_COMPUTE_SPACES, MESH_OUT_SPACE,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -368,6 +374,24 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// How far its user data, root views, root UAVs and immediate samplers
+    /// are moved from [`USER_DATA_SPACE`], [`ROOT_CBV_SPACE`] and
+    /// [`SAMPLER_SPACE`]: [`MESH_COMPUTE_SPACES`] for a mesh program lowered
+    /// as compute (a [`MeshFallback`]'s `compute`), 0 for any other shader.
+    pub fn space_shift(&self) -> u32 {
+        let compute = || -> Option<bool> {
+            let c = Container::parse(&self.dxil).ok()?;
+            let word = c.part(FourCC::DXIL)?.data.get(0..4)?;
+            // The program version word: kind 5 is compute.
+            Some(u32::from_le_bytes(word.try_into().ok()?) >> 16 == 5)
+        };
+        if self.stage == HwStage::Ms && compute() == Some(true) {
+            MESH_COMPUTE_SPACES
+        } else {
+            0
+        }
+    }
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -393,6 +417,150 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 ///
+/// What a mesh program translated by [`translate_mesh_as_compute`] writes,
+/// for hosts without mesh shaders.
+///
+/// The program is a compute shader with the mesh program's thread group,
+/// dispatched with the title's group count in x. It binds the user data,
+/// samplers and root views as any translated shader, and three raw UAVs in
+/// [`MESH_OUT_SPACE`]. Group `g` writes:
+///
+/// * `u0`, vertices: vertex `v` at record `g * max_vertices + v`, each record
+///   [`vertex_dwords`](Self::vertex_dwords) dwords: four per element of the
+///   mesh program's output signature, in signature order, the raw bits it
+///   exports (32-bit floats or integers as the element declares).
+/// * `u1`, triangles: primitive `p` at record `g * max_primitives + p`,
+///   three 32-bit indices into `u0`'s records (the group's first vertex
+///   added). Triangles no lane exports, or exports culled, are `0, 0, 0`
+///   (no area), so an indexed draw of `3 * max_primitives` indices per
+///   group draws the group's triangles.
+/// * `u2`, per-primitive outputs: record `g * max_primitives + p`, four
+///   dwords per element of the primitive signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    /// Lanes per group (`[numthreads(threads, 1, 1)]`).
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// Dwords per vertex record in `u0`.
+    pub vertex_dwords: u32,
+    /// Dwords per primitive record in `u2` (0: none).
+    pub primitive_dwords: u32,
+}
+
+impl MeshLayout {
+    /// Bytes `groups` groups write to `u0`, `u1` and `u2`.
+    pub fn bytes(&self, groups: u32) -> [u64; 3] {
+        let g = u64::from(groups);
+        [
+            g * u64::from(self.max_vertices) * u64::from(self.vertex_dwords) * 4,
+            g * u64::from(self.max_primitives) * 12,
+            g * u64::from(self.max_primitives) * u64::from(self.primitive_dwords) * 4,
+        ]
+    }
+}
+
+/// A mesh program for hosts without mesh shaders: the compute shader that
+/// runs it, and the vertex shader that draws what it wrote.
+///
+/// To draw `groups` groups: dispatch [`compute`](Self::compute) with
+/// `(groups, 1, 1)` and the `u0`-`u2` buffers of [`MeshLayout::bytes`]; then
+/// bind `u0`-`u2` as the root SRVs `t0`-`t2` in [`MESH_OUT_SPACE`] and draw
+/// [`vertex`](Self::vertex) with the title's pixel shader as a triangle list
+/// of `3 * max_primitives * groups`:
+///
+/// * indices, with `u1` as a 32-bit index buffer;
+/// * or, when [`expanded`](Self::expanded), vertices (no index buffer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFallback {
+    pub compute: HostShader,
+    pub vertex: HostShader,
+    /// The program has per-primitive outputs: the vertex shader passes them
+    /// on as constant outputs, drawn three unshared vertices per primitive.
+    pub expanded: bool,
+    pub layout: MeshLayout,
+}
+
+/// Translates the mesh program of a console shader container as a compute
+/// shader that writes its vertices and triangles to buffers, and the vertex
+/// shader that draws them ([`MeshFallback`]).
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ms)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a mesh program",
+        })?;
+    let p = crate::spill::build(&native)?;
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = st?;
+    emit_mesh_as_compute(&c, &native, &p, &st, &io, &res)
+}
+
+/// [`translate_mesh_as_compute`] for a program whose earlier stages already
+/// ran.
+pub fn emit_mesh_as_compute(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshFallback, ShaderError> {
+    let crate::native::StageIo::Ms(ms) = &native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a mesh program run as compute that is no mesh program",
+        });
+    };
+    let (compute, _, outputs, prims) = emit_program_with(c, native, p, st, io, res, true)?;
+    let layout = MeshLayout {
+        threads: ms.threads,
+        max_vertices: ms.max_vertices,
+        max_primitives: ms.max_primitives,
+        vertex_dwords: 4 * outputs.len() as u32,
+        primitive_dwords: 4 * prims.len() as u32,
+    };
+    Ok(MeshFallback {
+        compute,
+        vertex: fallback_vertex_shader(&outputs, &prims, &layout),
+        expanded: !prims.is_empty(),
+        layout,
+    })
+}
+
+/// The vertex shader of a [`MeshFallback`].
+fn fallback_vertex_shader(
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    layout: &MeshLayout,
+) -> HostShader {
+    HostShader {
+        stage: HwStage::Vs,
+        dxil: mesh_vs::vertex_shader(
+            outputs,
+            prims,
+            layout.vertex_dwords,
+            layout.primitive_dwords,
+        ),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+    }
+}
+
 /// A program refused at a lane mask with lanes elsewhere read as data is
 /// translated once more with mask operations on numbers read as the
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
@@ -731,6 +899,29 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_with(c, native, p, st, io, res, false)
+        .map(|(s, wave, _, _)| (s, wave))
+}
+
+/// [`emit_program`], or a mesh program as compute: the shader, the wave
+/// size, and the output and per-primitive signatures it was lowered with.
+fn emit_program_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    mesh_as_compute: bool,
+) -> Result<
+    (
+        HostShader,
+        Option<u32>,
+        Vec<container::SigElement>,
+        Vec<container::SigElement>,
+    ),
+    ShaderError,
+> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -794,6 +985,7 @@ fn emit_program(
         }
         _ => 0,
     };
+    let kept = (outputs.clone(), prims.clone());
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -804,6 +996,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        mesh_as_compute,
     })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -828,7 +1021,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, kept.0, kept.1))
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -2293,6 +2486,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_as_compute: false,
         })
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
@@ -2421,6 +2615,7 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                mesh_as_compute: false,
             })
             .unwrap();
             super::shader::CONSTANTS_RAW_HERE.set(None);
@@ -2579,6 +2774,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_as_compute: false,
         })
         .unwrap();
         let mut dxil = l.dxil;

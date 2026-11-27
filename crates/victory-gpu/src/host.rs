@@ -957,14 +957,35 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // The Agility runtime, when one is configured: the debug layer, the
+    // crash-tracing settings and the device all come from it then, so a
+    // Windows 10 host gets shader model 6.6.
+    let agility = match victory_shader::emit::agility::Factory::load() {
+        Ok(Some(f)) => {
+            f.apply_global();
+            tracing::info!(version = f.version, dir = %f.dir.display(), "Agility SDK ready");
+            Some(f)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "Agility SDK not loaded; falling back to system d3d12.dll");
+            None
+        }
+    };
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
         let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
         if debug {
-            let mut layer: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
+            let layer = match &agility {
+                Some(f) => f.debug().map(Some),
+                None => {
+                    let mut l: Option<ID3D12Debug> = None;
+                    D3D12GetDebugInterface(&mut l).map(|()| l)
+                }
+            };
+            match &layer {
+                Ok(layer) => layer.iter().for_each(|l| l.EnableDebugLayer()),
                 Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
             }
             // GPU-based validation (`VICTORY_D3D12_GBV`): out-of-range
@@ -972,7 +993,7 @@ fn create() -> windows::core::Result<Host> {
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
             if crate::switch::on("VICTORY_D3D12_GBV")
-                && let Some(l) = &layer
+                && let Some(l) = layer.as_ref().ok().and_then(|l| l.as_ref())
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
                     d1.SetEnableGPUBasedValidation(true);
@@ -988,10 +1009,14 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.
         if dred_any() {
-            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            if D3D12GetDebugInterface(&mut dred).is_ok()
-                && let Some(dred) = dred
-            {
+            let dred = match &agility {
+                Some(f) => f.dred().ok(),
+                None => {
+                    let mut d: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+                    D3D12GetDebugInterface(&mut d).ok().and(d)
+                }
+            };
+            if let Some(dred) = dred {
                 if dred_on() || dred_light() {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
@@ -1011,7 +1036,14 @@ fn create() -> windows::core::Result<Host> {
         // address and instruction) instead of a GPU fault and driver reset.
         if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
             let adapter = warp_adapter()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            device = Some(match &agility {
+                Some(f) => f.create_device(&adapter)?,
+                None => {
+                    let mut made: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut made)?;
+                    made.ok_or_else(windows::core::Error::empty)?
+                }
+            });
             tracing::info!("host device on the software adapter (WARP)");
         } else {
             device = Some(victory_shader::emit::host::create_preferred_device()?);

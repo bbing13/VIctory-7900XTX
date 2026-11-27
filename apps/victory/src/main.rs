@@ -72,6 +72,17 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Translate every mesh program found a second way (as compute, for
+    /// hosts without mesh shaders) and report which ones that form takes.
+    MeshCompute {
+        paths: Vec<PathBuf>,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     ///
@@ -204,6 +215,11 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::MeshCompute {
+            paths,
+            list,
+            jobs,
+        } => translate::mesh_compute(paths, list, jobs),
         Command::Translate {
             paths,
             validate,

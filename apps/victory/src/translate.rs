@@ -975,6 +975,100 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Translates every mesh program found a second way, as compute (for hosts
+/// without mesh shaders), and reports how many that form takes and what
+/// their layouts are.
+pub fn mesh_compute(paths: Vec<PathBuf>, list: bool, jobs: Option<usize>) -> Result<()> {
+    let paths = crate::default_paths(paths)?;
+    let _ = jobs;
+    let mut containers = 0usize;
+    let mut mesh = 0usize;
+    let mut translated = 0usize;
+    let mut failures: BTreeMap<String, usize> = BTreeMap::new();
+    let mut vertices = 0u64;
+    let mut primitives = 0u64;
+    let mut threads = 0u64;
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            for source in sources(&data) {
+                let Some(bytes) = source.bytes() else {
+                    continue;
+                };
+                let c = match Container::parse(&bytes) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                containers += 1;
+                let Some(dxil) = c.part(FourCC::DXIL) else {
+                    continue;
+                };
+                let Ok(programs) = native_programs(dxil.data) else {
+                    continue;
+                };
+                if !programs.iter().any(|p| p.stage == HwStage::Ms) {
+                    continue;
+                }
+                mesh += 1;
+                match victory_shader::emit::translate_mesh_as_compute(&bytes) {
+                    Ok(f) => {
+                        translated += 1;
+                        vertices += u64::from(f.layout.max_vertices);
+                        primitives += u64::from(f.layout.max_primitives);
+                        threads += u64::from(f.layout.threads);
+                        if list {
+                            println!(
+                                "ok    {} threads {} vertices {} primitives {} vertex-dwords {} primitive-dwords {} expanded {}",
+                                source.label(),
+                                f.layout.threads,
+                                f.layout.max_vertices,
+                                f.layout.max_primitives,
+                                f.layout.vertex_dwords,
+                                f.layout.primitive_dwords,
+                                f.expanded
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let key = e.to_string();
+                        *failures.entry(key.clone()).or_default() += 1;
+                        if list {
+                            println!("FAIL  {} {key}", source.label());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("containers   {containers}");
+    println!("mesh         {mesh} programs");
+    println!(
+        "as compute   {translated} translated, {} failed",
+        mesh - translated
+    );
+    if translated > 0 {
+        let n = translated as f64;
+        println!(
+            "layout       {:.1} threads, {:.1} vertices, {:.1} primitives a group on average",
+            threads as f64 / n,
+            vertices as f64 / n,
+            primitives as f64 / n
+        );
+    }
+    for (why, n) in &failures {
+        println!("  {n:5} {why}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.

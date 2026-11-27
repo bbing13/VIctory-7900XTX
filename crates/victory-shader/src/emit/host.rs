@@ -105,11 +105,33 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
 /// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
 /// default if there is no suitable enumerated adapter.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
+    // Windows 10's own D3D12 runtime stops at shader model 6.5, and every
+    // translated pipeline needs 6.6. An app-local Agility SDK supplies a
+    // newer D3D12Core.dll (`VICTORY_D3D12_AGILITY`, else `D3D12\` beside
+    // the executable); without one the system runtime is used and the
+    // caller's shader-model check says so by name.
+    let agility = match super::agility::Factory::load() {
+        Ok(Some(f)) => {
+            f.apply_global();
+            Some(f)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("Agility SDK not loaded ({e}); falling back to system d3d12.dll");
+            None
+        }
+    };
     let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
     let requested = requested.trim();
     // SAFETY: plain adapter queries and device creation.
     unsafe {
         let create = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+            if let Some(f) = &agility {
+                return match adapter {
+                    Some(adapter) => f.create_device(adapter),
+                    None => f.create_device(None),
+                };
+            }
             let mut device = None;
             match adapter {
                 Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
@@ -188,7 +210,15 @@ impl Host {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                // The Agility core runs WARP too, and then a software device
+                // reports 6.6 as well.
+                match super::agility::Factory::load() {
+                    Ok(Some(f)) => device = Some(f.create_device(&adapter).map_err(err)?),
+                    _ => {
+                        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                            .map_err(err)?;
+                    }
+                }
             } else {
                 let hardware = create_preferred_device().map_err(err)?;
                 // A machine without a graphics card gives the software
@@ -348,8 +378,15 @@ impl Host {
         unsafe {
             let mut blob = None;
             let mut error = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
-                .map_err(err)?;
+            // Through the Agility runtime when one is loaded: the system
+            // serializer on Windows 10 refuses the 1.1 heap-indexing flags.
+            super::agility::serialize_versioned_root_signature(
+                &self.device,
+                &desc,
+                &mut blob,
+                Some(&mut error),
+            )
+            .map_err(err)?;
             let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
             let bytes = std::slice::from_raw_parts(
                 blob.GetBufferPointer().cast::<u8>(),

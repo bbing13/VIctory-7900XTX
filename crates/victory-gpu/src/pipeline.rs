@@ -69,6 +69,8 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A mesh program run as compute (hosts without mesh shaders).
+    mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -123,6 +125,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                mesh_fallback: OnceLock::new(),
             })
         })
         .clone()
@@ -195,6 +198,30 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The mesh program run as compute and drawn by a vertex shader, made on
+    /// first use; one that does not translate is logged once.
+    pub(crate) fn mesh_fallback(&self) -> Option<&victory_shader::emit::MeshFallback> {
+        self.mesh_fallback
+            .get_or_init(|| {
+                let done = victory_shader::emit::translate_mesh_as_compute(&self.container);
+                match &done {
+                    Ok(f) => tracing::info!(
+                        hash = %self.hash,
+                        layout = ?f.layout,
+                        expanded = f.expanded,
+                        "mesh shader translated as compute"
+                    ),
+                    Err(e) => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "mesh shader does not translate as compute"
+                    ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
